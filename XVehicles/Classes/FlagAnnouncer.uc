@@ -292,4 +292,5 @@ function TeamMessage(PlayerReplicationInfo PRI, coerce string S, name Type, opti
 
 defaultproperties
 {
+	RemoteRole=ROLE_None
 }
