@@ -26,3 +26,7 @@ auto state Explode
 			T2.DrawScale *= Scale;
 	}
 }
+
+defaultproperties
+{
+}
