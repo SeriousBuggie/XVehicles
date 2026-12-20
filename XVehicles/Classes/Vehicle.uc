@@ -205,7 +205,6 @@ var vector VeryOldVel[2];	//Velocity recorded from last ticks (0-current tick, 1
 var bool bHitAPawn;
 var float bHitAnActor;
 var float NextZoneDmgTime;
-var bool bHitASmallerVehicle;
 
 //Armor
 struct VArmorType
@@ -1935,10 +1934,9 @@ simulated function Tick( float Delta )
 		}
 	}
 
-	if (bHitAPawn || bHitASmallerVehicle)
+	if (bHitAPawn)
 	{
 		bHitAPawn = False;
-		bHitASmallerVehicle = False;
 		Velocity = VeryOldVel[1];
 		VeryOldVel[0] = VeryOldVel[1];
 	}
@@ -4267,11 +4265,6 @@ simulated function DrawHealthBar(Canvas C, int Health, int MaxHealth, int X, int
 	C.DrawTile(Texture'Misc',HBWeight * HealthPct, HBHeight,60,60,64,64);
 }
 
-function vector VectorProjection(vector VProjector, vector VProjectedOn)
-{
-	return VProjectedOn + Normal(-VProjectedOn)*(((-VProjectedOn) dot ( VProjector - VProjectedOn )) / VSize( VProjectedOn));
-}
-
 simulated function Bump(Actor Other)
 {
 	if (bInBump)
@@ -4287,7 +4280,8 @@ simulated function SingularBump(Actor Other)
 	local vector OtVel,MyVel;
 	local float Sp, Dmg;
 	local vector Dir;
-	local vector befOtVel, befMyVel, NVelH;
+	local vector NVelH, Hit;
+	local float Closing;
 	local Pawn RealInstigator, RealOtherInstigator;
 	local Vehicle Veh;
 	
@@ -4314,9 +4308,6 @@ simulated function SingularBump(Actor Other)
 		MyVel = Velocity;
 		Dir = Normal(Other.Location-Location);
 
-		befOtVel = Veh.VeryOldVel[1];
-		befMyVel = VeryOldVel[1];
-		
 		if (Accel == 0)
 		{
 			if ((Normal(OtVel) dot vector(Rotation)) >= 0)
@@ -4330,7 +4321,15 @@ simulated function SingularBump(Actor Other)
 		Veh.PendingBump = Self;
 		
 		NVelH = Velocity - Other.Velocity;
-		Sp = VSize(NVelH);
+		// How fast they close in on each other. Scraping past doesn't count as a hit
+		Hit = Other.Location - Location;
+		if (Abs(Hit.Z) < CollisionHeight + Other.CollisionHeight - 4)
+			Hit.Z = 0;
+		else // one is on top of the other
+			Hit = Hit*vect(0,0,1);
+		Hit = Normal(Hit);
+		Closing = FMax(NVelH dot Hit, 0);
+		Sp = Closing;
 		
 		RealInstigator = Instigator;
 		if ((Velocity Dot Dir) <= 0)
@@ -4352,56 +4351,29 @@ simulated function SingularBump(Actor Other)
 			TakeDamage(Dmg,RealOtherInstigator,Other.Location,NVelH*Other.Mass,'Crushed');
 		}
 		
-		if (Other.Mass/Mass >= 2.0 && (Velocity Dot Dir)>0 )
-			Velocity *= 0.25;
-		else if (Other.Mass/Mass >= 2.0 || StationaryPhys(Other) != None)
+		if (Role == ROLE_Authority && Mass/Other.Mass < 2.0 && Other.Mass/Mass < 2.0)
 		{
-			Velocity = Other.Velocity * 1.15;
-			Move((Other.Location - Other.OldLocation)*1.5);
+			Sp = Closing * (Mass/Other.Mass);
+			if( Sp>250 )
+				Other.TakeDamage((Sp-200)/20,RealInstigator,Location,200*Normal(Velocity)*Mass,'Crushed');
+
+			Sp = Closing * (Other.Mass/Mass);
+			if( Sp>250 )
+				TakeDamage((Sp-200)/20,RealOtherInstigator,Other.Location,200*Normal(OtVel)*Other.Mass,'Crushed');
 		}
-		else if ((Mass/Other.Mass >= 2.0 && (Velocity Dot Dir) > 0) || StationaryPhys(self) != None)
-		{
-			Other.Velocity = Velocity * 1.15;
-			Other.Move((Location - OldLocation)*1.5);
-			bHitASmallerVehicle = True;
-		}
-		else if (Mass/Other.Mass >= 2.0)
-			Other.Velocity *= 0.25;
+
+		// Split the closing speed by mass. Uses the speeds from before the hit because TakeDamage pushes them too
+		Velocity = MyVel;
+		Other.Velocity = OtVel;
+		if (StationaryPhys(Other) != None)
+			Velocity -= Hit*Closing;
+		else if (StationaryPhys(self) != None)
+			Other.Velocity += Hit*Closing;
 		else
 		{
-			if (Role == ROLE_Authority)
-			{
-				Sp = VSize(NVelH) * (Mass/Other.Mass);
-				if( Sp>250 )
-					Other.TakeDamage((Sp-200)/20,RealInstigator,Location,200*Normal(Velocity)*Mass,'Crushed');
-		
-				Sp = VSize(NVelH) * (Other.Mass/Mass);
-				if( Sp>250 )
-					TakeDamage((Sp-200)/20,RealOtherInstigator,Other.Location,200*Normal(OtVel)*Other.Mass,'Crushed');
-			}
-	
-			NVelH = (Mass*befMyVel + Other.Mass*befOtVel) / (Mass+Other.Mass);	//Inelastic collision calculation (not the most realistic for vehicles, but good, reliable and simple enough for the main objectve)
-	
-			if (Self.IsA('WheeledCarPhys') || Self.IsA('TreadCraftPhys'))
-			{
-				if ( Vector(Rotation) Dot Normal(NVelH) > 0)
-				{
-					NVelH = VectorProjection(NVelH, 65535*vector(Rotation));
-					OldAccelD = 1;
-				}
-				else
-				{
-					NVelH = VectorProjection(NVelH, -65535*vector(Rotation));
-					OldAccelD = -1;
-				}
-	
-				Veh.OldAccelD = OldAccelD;
-			}
-	
-			Other.Velocity = NVelH;
-			Velocity = NVelH*0.99;
+			Velocity -= Hit*(Closing*Other.Mass/(Mass + Other.Mass));
+			Other.Velocity += Hit*(Closing*Mass/(Mass + Other.Mass));
 		}
-		
 	}
 	else if (IsSolidActor(Other) &&
 		Location.Z - CollisionHeight >= Other.Location.Z + Other.CollisionHeight - FMax(MaxObstclHeight, 2.f))
@@ -4580,6 +4552,10 @@ simulated singular function HitWall( vector HitNormal, Actor Wall )
 	local float BMulti,VSpee;
 	local vector OtherHitN;
 //	Log(Name @ Level.TimeSeconds @ Location @ Velocity @ "HitWall" @ HitNormal @ Wall @ FallingLenghtZ);
+
+	// Bump already handled the hit
+	if (Vehicle(Wall) != None)
+		return;
 
 	OtherHitN = HitNormal;
 
