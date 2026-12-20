@@ -177,6 +177,8 @@ var(SlopedPhys) float ZRange;
 var(SlopedPhys) float MaxObstclHeight;
 var() bool bDestroyUpsideDown;
 var GVehTrailer GVT;
+var vector WheelSink;	// body offset from the wheels, GVT.PrePivot springs after it
+var float RideZ, RideVel;	// height and vertical speed of the body on its springs
 // Bot driving: the node it just passed and the one after it, see KeepPassedNode
 var NavigationPoint PassedNode, AfterPassed;
 var Bot PassedBy;
@@ -203,7 +205,6 @@ var vector VeryOldVel[2];	//Velocity recorded from last ticks (0-current tick, 1
 var bool bHitAPawn;
 var float bHitAnActor;
 var float NextZoneDmgTime;
-var bool bHitASmallerVehicle;
 
 //Armor
 struct VArmorType
@@ -384,6 +385,11 @@ const RemoteYawEase = 20.0;	// someone else's vehicle eases into a new yaw: 63% 
 // A smoothed floor normal this close to its target has arrived, about 0.26 degrees.
 // It was 0.999 (2.56 degrees), which ended every tilt with a 2.5 degree snap
 const NormalDone = 0.99999;
+
+// Leaving the floor faster than this (uu/s) is a jump. Anything slower gets held down on it
+const HoldSpeed = 300.0;
+const RideRate = 15.0;	// spring stiffness, higher follows the wheels quicker
+const RideRoom = 10.0;	// how far the body can move on its springs, up or down
 
 // Chase view and tunnels ahead, see TunnelView
 const TunnelLook = 1600.0;	// how far ahead the view looks for a tunnel mouth
@@ -1715,7 +1721,7 @@ simulated function ClientUpdateState(float Delta)
 	if (Dist > 122500) // 350*350
 		SetLocation(ServerPredictLocation);
 	else if (Dist > 1)
-		MoveSmooth(Diff*0.1);
+		MoveSmooth(Diff*(1.0 - Exp(-6.3*Delta))); // 0.1 per frame at 60 fps
 }
 // Server send to client vehicle pos/rot/vel
 function ServerPackState(float Delta)
@@ -1894,6 +1900,8 @@ simulated function Tick( float Delta )
 	PendingBump = None;
 	
 	bSlopedG = CheckOnGround();
+	if (!bSlopedG && bOldOnGround && bSlopedPhys)
+		bSlopedG = HoldGround(Delta);
 
 	VeryOldVel[1] = VeryOldVel[0];
 	VeryOldVel[0] = Velocity;
@@ -1926,10 +1934,9 @@ simulated function Tick( float Delta )
 		}
 	}
 
-	if (bHitAPawn || bHitASmallerVehicle)
+	if (bHitAPawn)
 	{
 		bHitAPawn = False;
-		bHitASmallerVehicle = False;
 		Velocity = VeryOldVel[1];
 		VeryOldVel[0] = VeryOldVel[1];
 	}
@@ -2132,6 +2139,8 @@ simulated function Tick( float Delta )
 	if (Level.NetMode < NM_Client) // NM_StandAlone included for demorec support
 		ServerPackState(Delta);
 	UpdateDriverInput(Delta);
+	if (bSlopedG && bSlopedPhys)
+		FollowGround();
 	if (NewMove != None)
 	{
 		NewMove.SavedVelocity = Velocity;
@@ -2243,6 +2252,7 @@ simulated function AttachmentsTick( float Delta ) // Update attachment's locatio
 {
 local VehicleAttachment vat;
 
+	RideSpring(Delta);
 	For ( vat=AttachmentList; vat!=None; vat=vat.NextAttachment )
 	{
 		if (WeaponAttachment(vat)!=None)
@@ -2391,10 +2401,10 @@ simulated function bool CheckOnGround()
 					if (ActualGVTNormal.Z < 0)
 						ActualGVTNormal = -ActualGVTNormal;
 					GVTLoc = MLoc - Normal(WZRange)*CollisionHeight;
-					GVT.PrePivot = GVTLoc - Location;
+					WheelSink = GVTLoc - Location;
 					S = ActualGVTNormal;
 					S.Z = 0;
-					GVT.PrePivot.Z = FClamp(GVT.PrePivot.Z, -FMax(MaxObstclHeight, 
+					WheelSink.Z = FClamp(WheelSink.Z, -FMax(MaxObstclHeight, 
 						CollisionRadius*FMin(1.0, VSize(S)/FMax(0.707, S.Z))), 0);
 				}
 	
@@ -2454,10 +2464,10 @@ simulated function bool CheckOnGround()
 				if (ActualGVTNormal.Z < 0)
 					ActualGVTNormal = -ActualGVTNormal;
 				GVTLoc = MLoc - Normal(WZRange)*CollisionHeight;
-				GVT.PrePivot = GVTLoc - Location;
+				WheelSink = GVTLoc - Location;
 				S = ActualGVTNormal;
 				S.Z = 0;
-				GVT.PrePivot.Z = FClamp(GVT.PrePivot.Z, -FMax(MaxObstclHeight, 
+				WheelSink.Z = FClamp(WheelSink.Z, -FMax(MaxObstclHeight, 
 					CollisionRadius*FMin(1.0, VSize(S)/FMax(0.707, S.Z))), 0);
 			}
 			else
@@ -2472,6 +2482,63 @@ simulated function bool CheckOnGround()
 	LastCheckOnGroundTime = Level.TimeSeconds;
 	bLastCheckOnGroundResult = ret;
 	return ret;
+}
+
+// Keeps the vehicle on the floor when the ground drops away a little, like on top of a hill
+simulated function bool HoldGround(float Delta)
+{
+	local vector HL, HN, Start, Ex;
+
+	// a jump or a kick
+	if ((Velocity dot ActualFloorNormal) > HoldSpeed)
+		return false;
+	Ex.X = CollisionRadius;
+	Ex.Y = CollisionRadius;
+	Start = Location;
+	Start.Z -= CollisionHeight - 1;
+	if (FloorTrace(HL, HN, Start - vect(0,0,1)*(7 + HoldSpeed*Delta), Start, Ex) == None || HN.Z < 0.7)
+		return false;
+	Move(vect(0,0,1)*(HL.Z - Start.Z + 2));
+	return CheckOnGround();
+}
+
+// Suspension for the visible body. It has to run after the engine moved the vehicle or the body is a frame late.
+// Works with the speed at the end of the frame because the spring blows up at low fps without it
+simulated function RideSpring(float Delta)
+{
+	local float Want, H;
+
+	if (GVT == None || !bSlopedPhys || Delta <= 0)
+		return;
+	H = RideRate*Delta;
+	Want = Location.Z + WheelSink.Z;
+	if (Abs(RideZ - Want) > 100) // just spawned or teleported
+	{
+		RideZ = Want;
+		RideVel = Velocity.Z;
+	}
+	RideVel = (RideVel + 2*H*Velocity.Z + RideRate*H*(Want - RideZ))/(1 + 2*H + H*H);
+	RideZ += RideVel*Delta;
+	if (Abs(RideZ - Want) > RideRoom)
+	{
+		RideZ = Want + FClamp(RideZ - Want, -RideRoom, RideRoom);
+		RideVel = Velocity.Z;
+	}
+	GVT.PrePivot.X += (WheelSink.X - GVT.PrePivot.X)*(H/(1 + H));
+	GVT.PrePivot.Y += (WheelSink.Y - GVT.PrePivot.Y)*(H/(1 + H));
+	GVT.PrePivot.Z = RideZ - Location.Z;
+}
+
+// Turns speed that points off the floor along it without losing any
+simulated function FollowGround()
+{
+	local float Off, Speed;
+
+	Off = Velocity dot ActualFloorNormal;
+	if (Off > HoldSpeed || Off <= 0)
+		return;
+	Speed = VSize(Velocity);
+	Velocity = Normal(Velocity - ActualFloorNormal*Off)*Speed;
 }
 
 simulated function ResetPhysics(Pawn Other)
@@ -4198,11 +4265,6 @@ simulated function DrawHealthBar(Canvas C, int Health, int MaxHealth, int X, int
 	C.DrawTile(Texture'Misc',HBWeight * HealthPct, HBHeight,60,60,64,64);
 }
 
-function vector VectorProjection(vector VProjector, vector VProjectedOn)
-{
-	return VProjectedOn + Normal(-VProjectedOn)*(((-VProjectedOn) dot ( VProjector - VProjectedOn )) / VSize( VProjectedOn));
-}
-
 simulated function Bump(Actor Other)
 {
 	if (bInBump)
@@ -4218,7 +4280,8 @@ simulated function SingularBump(Actor Other)
 	local vector OtVel,MyVel;
 	local float Sp, Dmg;
 	local vector Dir;
-	local vector befOtVel, befMyVel, NVelH;
+	local vector NVelH, Hit;
+	local float Closing;
 	local Pawn RealInstigator, RealOtherInstigator;
 	local Vehicle Veh;
 	
@@ -4245,9 +4308,6 @@ simulated function SingularBump(Actor Other)
 		MyVel = Velocity;
 		Dir = Normal(Other.Location-Location);
 
-		befOtVel = Veh.VeryOldVel[1];
-		befMyVel = VeryOldVel[1];
-		
 		if (Accel == 0)
 		{
 			if ((Normal(OtVel) dot vector(Rotation)) >= 0)
@@ -4261,7 +4321,15 @@ simulated function SingularBump(Actor Other)
 		Veh.PendingBump = Self;
 		
 		NVelH = Velocity - Other.Velocity;
-		Sp = VSize(NVelH);
+		// How fast they close in on each other. Scraping past doesn't count as a hit
+		Hit = Other.Location - Location;
+		if (Abs(Hit.Z) < CollisionHeight + Other.CollisionHeight - 4)
+			Hit.Z = 0;
+		else // one is on top of the other
+			Hit = Hit*vect(0,0,1);
+		Hit = Normal(Hit);
+		Closing = FMax(NVelH dot Hit, 0);
+		Sp = Closing;
 		
 		RealInstigator = Instigator;
 		if ((Velocity Dot Dir) <= 0)
@@ -4283,56 +4351,29 @@ simulated function SingularBump(Actor Other)
 			TakeDamage(Dmg,RealOtherInstigator,Other.Location,NVelH*Other.Mass,'Crushed');
 		}
 		
-		if (Other.Mass/Mass >= 2.0 && (Velocity Dot Dir)>0 )
-			Velocity *= 0.25;
-		else if (Other.Mass/Mass >= 2.0 || StationaryPhys(Other) != None)
+		if (Role == ROLE_Authority && Mass/Other.Mass < 2.0 && Other.Mass/Mass < 2.0)
 		{
-			Velocity = Other.Velocity * 1.15;
-			Move((Other.Location - Other.OldLocation)*1.5);
+			Sp = Closing * (Mass/Other.Mass);
+			if( Sp>250 )
+				Other.TakeDamage((Sp-200)/20,RealInstigator,Location,200*Normal(Velocity)*Mass,'Crushed');
+
+			Sp = Closing * (Other.Mass/Mass);
+			if( Sp>250 )
+				TakeDamage((Sp-200)/20,RealOtherInstigator,Other.Location,200*Normal(OtVel)*Other.Mass,'Crushed');
 		}
-		else if ((Mass/Other.Mass >= 2.0 && (Velocity Dot Dir) > 0) || StationaryPhys(self) != None)
-		{
-			Other.Velocity = Velocity * 1.15;
-			Other.Move((Location - OldLocation)*1.5);
-			bHitASmallerVehicle = True;
-		}
-		else if (Mass/Other.Mass >= 2.0)
-			Other.Velocity *= 0.25;
+
+		// Split the closing speed by mass. Uses the speeds from before the hit because TakeDamage pushes them too
+		Velocity = MyVel;
+		Other.Velocity = OtVel;
+		if (StationaryPhys(Other) != None)
+			Velocity -= Hit*Closing;
+		else if (StationaryPhys(self) != None)
+			Other.Velocity += Hit*Closing;
 		else
 		{
-			if (Role == ROLE_Authority)
-			{
-				Sp = VSize(NVelH) * (Mass/Other.Mass);
-				if( Sp>250 )
-					Other.TakeDamage((Sp-200)/20,RealInstigator,Location,200*Normal(Velocity)*Mass,'Crushed');
-		
-				Sp = VSize(NVelH) * (Other.Mass/Mass);
-				if( Sp>250 )
-					TakeDamage((Sp-200)/20,RealOtherInstigator,Other.Location,200*Normal(OtVel)*Other.Mass,'Crushed');
-			}
-	
-			NVelH = (Mass*befMyVel + Other.Mass*befOtVel) / (Mass+Other.Mass);	//Inelastic collision calculation (not the most realistic for vehicles, but good, reliable and simple enough for the main objectve)
-	
-			if (Self.IsA('WheeledCarPhys') || Self.IsA('TreadCraftPhys'))
-			{
-				if ( Vector(Rotation) Dot Normal(NVelH) > 0)
-				{
-					NVelH = VectorProjection(NVelH, 65535*vector(Rotation));
-					OldAccelD = 1;
-				}
-				else
-				{
-					NVelH = VectorProjection(NVelH, -65535*vector(Rotation));
-					OldAccelD = -1;
-				}
-	
-				Veh.OldAccelD = OldAccelD;
-			}
-	
-			Other.Velocity = NVelH;
-			Velocity = NVelH*0.99;
+			Velocity -= Hit*(Closing*Other.Mass/(Mass + Other.Mass));
+			Other.Velocity += Hit*(Closing*Mass/(Mass + Other.Mass));
 		}
-		
 	}
 	else if (IsSolidActor(Other) &&
 		Location.Z - CollisionHeight >= Other.Location.Z + Other.CollisionHeight - FMax(MaxObstclHeight, 2.f))
@@ -4512,6 +4553,10 @@ simulated singular function HitWall( vector HitNormal, Actor Wall )
 	local vector OtherHitN;
 //	Log(Name @ Level.TimeSeconds @ Location @ Velocity @ "HitWall" @ HitNormal @ Wall @ FallingLenghtZ);
 
+	// Bump already handled the hit
+	if (Vehicle(Wall) != None)
+		return;
+
 	OtherHitN = HitNormal;
 
 //	if (Bot(Driver) != None)
@@ -4570,6 +4615,15 @@ simulated singular function HitWall( vector HitNormal, Actor Wall )
 
 	if (bBigVehicle)
 		MoveSmooth(OtherHitN/4);
+
+	// Drive up onto the slope. The checks below bounce off anything over 8 degrees
+	if (bOnGround && bSlopedPhys && HitNormal.Z >= 0.7 && (Wall == None || Wall == Level || Mover(Wall) != None || IsSolidActor(Wall)))
+	{
+		Velocity = SetUpNewMVelocity(Velocity, HitNormal, 0);
+		ActualFloorNormal = HitNormal;
+		ActualGVTNormal = HitNormal;
+		return;
+	}
 
 	if (bSlopedPhys && Abs(FloorNormal.Z - HitNormal.Z) > 0.45)
 	{
