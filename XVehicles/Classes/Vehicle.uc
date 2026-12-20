@@ -1721,7 +1721,7 @@ simulated function ClientUpdateState(float Delta)
 	if (Dist > 122500) // 350*350
 		SetLocation(ServerPredictLocation);
 	else if (Dist > 1)
-		MoveSmooth(Diff*0.1);
+		MoveSmooth(Diff*(1.0 - Exp(-6.3*Delta))); // 0.1 per frame at 60 fps
 }
 // Server send to client vehicle pos/rot/vel
 function ServerPackState(float Delta)
