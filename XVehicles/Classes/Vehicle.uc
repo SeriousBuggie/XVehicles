@@ -385,6 +385,9 @@ const RemoteYawEase = 20.0;	// someone else's vehicle eases into a new yaw: 63% 
 // It was 0.999 (2.56 degrees), which ended every tilt with a 2.5 degree snap
 const NormalDone = 0.99999;
 
+// Leaving the floor faster than this (uu/s) is a jump. Anything slower gets held down on it
+const HoldSpeed = 300.0;
+
 // Chase view and tunnels ahead, see TunnelView
 const TunnelLook = 1600.0;	// how far ahead the view looks for a tunnel mouth
 const TunnelFull = 500.0;	// the view is all the way down this close to it
@@ -1894,6 +1897,8 @@ simulated function Tick( float Delta )
 	PendingBump = None;
 	
 	bSlopedG = CheckOnGround();
+	if (!bSlopedG && bOldOnGround && bSlopedPhys)
+		bSlopedG = HoldGround(Delta);
 
 	VeryOldVel[1] = VeryOldVel[0];
 	VeryOldVel[0] = Velocity;
@@ -2132,6 +2137,8 @@ simulated function Tick( float Delta )
 	if (Level.NetMode < NM_Client) // NM_StandAlone included for demorec support
 		ServerPackState(Delta);
 	UpdateDriverInput(Delta);
+	if (bSlopedG && bSlopedPhys)
+		FollowGround();
 	if (NewMove != None)
 	{
 		NewMove.SavedVelocity = Velocity;
@@ -2472,6 +2479,36 @@ simulated function bool CheckOnGround()
 	LastCheckOnGroundTime = Level.TimeSeconds;
 	bLastCheckOnGroundResult = ret;
 	return ret;
+}
+
+// Keeps the vehicle on the floor when the ground drops away a little, like on top of a hill
+simulated function bool HoldGround(float Delta)
+{
+	local vector HL, HN, Start, Ex;
+
+	// a jump or a kick
+	if ((Velocity dot ActualFloorNormal) > HoldSpeed)
+		return false;
+	Ex.X = CollisionRadius;
+	Ex.Y = CollisionRadius;
+	Start = Location;
+	Start.Z -= CollisionHeight - 1;
+	if (FloorTrace(HL, HN, Start - vect(0,0,1)*(7 + HoldSpeed*Delta), Start, Ex) == None || HN.Z < 0.7)
+		return false;
+	Move(vect(0,0,1)*(HL.Z - Start.Z + 2));
+	return CheckOnGround();
+}
+
+// Turns speed that points off the floor along it without losing any
+simulated function FollowGround()
+{
+	local float Off, Speed;
+
+	Off = Velocity dot ActualFloorNormal;
+	if (Off > HoldSpeed || Off <= 0)
+		return;
+	Speed = VSize(Velocity);
+	Velocity = Normal(Velocity - ActualFloorNormal*Off)*Speed;
 }
 
 simulated function ResetPhysics(Pawn Other)
@@ -4570,6 +4607,15 @@ simulated singular function HitWall( vector HitNormal, Actor Wall )
 
 	if (bBigVehicle)
 		MoveSmooth(OtherHitN/4);
+
+	// Drive up onto the slope. The checks below bounce off anything over 8 degrees
+	if (bOnGround && bSlopedPhys && HitNormal.Z >= 0.7 && (Wall == None || Wall == Level || Mover(Wall) != None || IsSolidActor(Wall)))
+	{
+		Velocity = SetUpNewMVelocity(Velocity, HitNormal, 0);
+		ActualFloorNormal = HitNormal;
+		ActualGVTNormal = HitNormal;
+		return;
+	}
 
 	if (bSlopedPhys && Abs(FloorNormal.Z - HitNormal.Z) > 0.45)
 	{
