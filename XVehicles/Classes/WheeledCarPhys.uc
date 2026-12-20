@@ -627,7 +627,7 @@ simulated function AttachmentsTick( float Delta )
 			WheelsPitch = WheelsPitch & 65535;
 		BaseLoc = Location;
 		if (bSlopedPhys && GVT != None)
-			BaseLoc += GVT.PrePivot;
+			BaseLoc += WheelSink;
 		LocSame = Location == OldLocation;
 		For( i=0; i<NumWheels; i++ )
 		{

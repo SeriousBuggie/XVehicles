@@ -177,6 +177,8 @@ var(SlopedPhys) float ZRange;
 var(SlopedPhys) float MaxObstclHeight;
 var() bool bDestroyUpsideDown;
 var GVehTrailer GVT;
+var vector WheelSink;	// body offset from the wheels, GVT.PrePivot springs after it
+var float RideZ, RideVel;	// height and vertical speed of the body on its springs
 // Bot driving: the node it just passed and the one after it, see KeepPassedNode
 var NavigationPoint PassedNode, AfterPassed;
 var Bot PassedBy;
@@ -387,6 +389,8 @@ const NormalDone = 0.99999;
 
 // Leaving the floor faster than this (uu/s) is a jump. Anything slower gets held down on it
 const HoldSpeed = 300.0;
+const RideRate = 15.0;	// spring stiffness, higher follows the wheels quicker
+const RideRoom = 10.0;	// how far the body can move on its springs, up or down
 
 // Chase view and tunnels ahead, see TunnelView
 const TunnelLook = 1600.0;	// how far ahead the view looks for a tunnel mouth
@@ -2250,6 +2254,7 @@ simulated function AttachmentsTick( float Delta ) // Update attachment's locatio
 {
 local VehicleAttachment vat;
 
+	RideSpring(Delta);
 	For ( vat=AttachmentList; vat!=None; vat=vat.NextAttachment )
 	{
 		if (WeaponAttachment(vat)!=None)
@@ -2398,10 +2403,10 @@ simulated function bool CheckOnGround()
 					if (ActualGVTNormal.Z < 0)
 						ActualGVTNormal = -ActualGVTNormal;
 					GVTLoc = MLoc - Normal(WZRange)*CollisionHeight;
-					GVT.PrePivot = GVTLoc - Location;
+					WheelSink = GVTLoc - Location;
 					S = ActualGVTNormal;
 					S.Z = 0;
-					GVT.PrePivot.Z = FClamp(GVT.PrePivot.Z, -FMax(MaxObstclHeight, 
+					WheelSink.Z = FClamp(WheelSink.Z, -FMax(MaxObstclHeight, 
 						CollisionRadius*FMin(1.0, VSize(S)/FMax(0.707, S.Z))), 0);
 				}
 	
@@ -2461,10 +2466,10 @@ simulated function bool CheckOnGround()
 				if (ActualGVTNormal.Z < 0)
 					ActualGVTNormal = -ActualGVTNormal;
 				GVTLoc = MLoc - Normal(WZRange)*CollisionHeight;
-				GVT.PrePivot = GVTLoc - Location;
+				WheelSink = GVTLoc - Location;
 				S = ActualGVTNormal;
 				S.Z = 0;
-				GVT.PrePivot.Z = FClamp(GVT.PrePivot.Z, -FMax(MaxObstclHeight, 
+				WheelSink.Z = FClamp(WheelSink.Z, -FMax(MaxObstclHeight, 
 					CollisionRadius*FMin(1.0, VSize(S)/FMax(0.707, S.Z))), 0);
 			}
 			else
@@ -2497,6 +2502,33 @@ simulated function bool HoldGround(float Delta)
 		return false;
 	Move(vect(0,0,1)*(HL.Z - Start.Z + 2));
 	return CheckOnGround();
+}
+
+// Suspension for the visible body. It has to run after the engine moved the vehicle or the body is a frame late.
+// Works with the speed at the end of the frame because the spring blows up at low fps without it
+simulated function RideSpring(float Delta)
+{
+	local float Want, H;
+
+	if (GVT == None || !bSlopedPhys || Delta <= 0)
+		return;
+	H = RideRate*Delta;
+	Want = Location.Z + WheelSink.Z;
+	if (Abs(RideZ - Want) > 100) // just spawned or teleported
+	{
+		RideZ = Want;
+		RideVel = Velocity.Z;
+	}
+	RideVel = (RideVel + 2*H*Velocity.Z + RideRate*H*(Want - RideZ))/(1 + 2*H + H*H);
+	RideZ += RideVel*Delta;
+	if (Abs(RideZ - Want) > RideRoom)
+	{
+		RideZ = Want + FClamp(RideZ - Want, -RideRoom, RideRoom);
+		RideVel = Velocity.Z;
+	}
+	GVT.PrePivot.X += (WheelSink.X - GVT.PrePivot.X)*(H/(1 + H));
+	GVT.PrePivot.Y += (WheelSink.Y - GVT.PrePivot.Y)*(H/(1 + H));
+	GVT.PrePivot.Z = RideZ - Location.Z;
 }
 
 // Turns speed that points off the floor along it without losing any
